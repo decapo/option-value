@@ -9,8 +9,13 @@ struct OptionQuote: Identifiable, Sendable {
     let expiration: Date
     let bid: Double?
     let ask: Double?
+    /// When the bid and ask were last updated. Options are quoted for fewer hours than stocks trade, so
+    /// this can be hours old while the stock is still moving.
+    var quotedAt: Date?
     let last: Double?
-    let impliedVolatility: Double?
+    /// As Alpaca reports it: worked out from this quote and the stock's price *now*, however old the
+    /// quote is. `MarketStore.refresh` replaces it with the IV at the time of the quote.
+    var impliedVolatility: Double?
     let delta: Double?
     let volume: Double?
 
@@ -113,7 +118,25 @@ struct AlpacaClient {
         return response.trades.mapValues(\.p)
     }
 
-    /// Latest quote, trade and IV for up to 100 option contracts, keyed by OCC symbol.
+    /// The stock's price at a past moment: the close of the last one-minute bar that began at or before it,
+    /// looking back up to a week. Nil if there is none.
+    func stockPrice(_ symbol: String, at date: Date) async throws -> Double? {
+        struct Bar: Decodable { let c: Double }  // c = close
+        struct Response: Decodable { let bars: [Bar]? }
+        let ticker = symbol.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? symbol
+        let response: Response = try await get("https://data.alpaca.markets/v2/stocks/\(ticker)/bars", [
+            "timeframe": "1Min",
+            "start": date.addingTimeInterval(-7 * 86_400).formatted(.iso8601),
+            "end": date.formatted(.iso8601),
+            "sort": "desc",
+            "limit": "1",
+        ])
+        return response.bars?.first?.c
+    }
+
+    /// Latest quote, trade and IV for up to 100 option contracts, keyed by OCC symbol. The latest quote and
+    /// trade include the early (7:30–9:25 AM ET) and late (4:00–4:15 PM ET) option sessions of the
+    /// contracts that have them.
     func optionQuotes(_ symbols: [String]) async throws -> [String: OptionQuote] {
         let response: SnapshotsResponse = try await get("https://data.alpaca.markets/v1beta1/options/snapshots",
                                                         ["symbols": symbols.joined(separator: ",")])
@@ -181,10 +204,10 @@ private struct AlpacaErrorResponse: Decodable {
 }
 
 /// Response of both option snapshot endpoints. Alpaca uses short field names:
-/// bp/ap = bid/ask price, p = trade price, v = volume.
+/// bp/ap = bid/ask price, t = time, p = trade price, v = volume.
 private struct SnapshotsResponse: Decodable {
     struct Snapshot: Decodable {
-        struct Quote: Decodable { let bp: Double; let ap: Double }
+        struct Quote: Decodable { let bp: Double; let ap: Double; let t: String? }
         struct Trade: Decodable { let p: Double }
         struct Bar: Decodable { let v: Double }
         struct Greeks: Decodable { let delta: Double }
@@ -210,10 +233,16 @@ private struct SnapshotsResponse: Decodable {
                 symbol: symbol, underlying: contract.underlying, type: contract.type,
                 strike: contract.strike, expiration: contract.expiration,
                 bid: snapshot.latestQuote?.bp, ask: snapshot.latestQuote?.ap,
-                last: snapshot.latestTrade?.p, impliedVolatility: snapshot.impliedVolatility,
+                quotedAt: snapshot.latestQuote?.t.flatMap(alpacaDate), last: snapshot.latestTrade?.p, impliedVolatility: snapshot.impliedVolatility,
                 delta: snapshot.greeks?.delta, volume: snapshot.dailyBar?.v)
         }
     }
+}
+
+/// Alpaca's timestamps are RFC 3339 with up to nine decimals of a second, e.g. 2026-12-11T21:14:59.999607894Z.
+/// The decimals are dropped: whole seconds are enough here.
+private func alpacaDate(_ text: String) -> Date? {
+    try? Date(text.replacing(/\.\d+/, with: ""), strategy: .iso8601)
 }
 
 /// OCC option symbol: underlying, yyMMdd, C/P, strike × 1000 padded to 8 digits, e.g. DRAM270219C00049000.

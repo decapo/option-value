@@ -11,6 +11,8 @@ nonisolated(unsafe) var liveClockFails = true     // live host answers 401 (pape
 nonisolated(unsafe) var allClocksFail = false
 nonisolated(unsafe) var requests: [String] = []
 nonisolated(unsafe) var loopPages = 0              // requests served for the endless LOOP chain
+nonisolated(unsafe) var quoteTime = "2026-11-13T15:00:00.123456789Z"  // when the option snapshot was quoted
+nonisolated(unsafe) var barsFail = false           // stock bars answer 403
 // Hyperliquid: the allMids answer of each exchange ("" is the main one), the perpDexs answer, and a switch
 // that makes every request fail as if the network were down.
 nonisolated(unsafe) var hlMids = [
@@ -76,7 +78,12 @@ final class StubNetwork: URLProtocol {
         case "/v2/stocks/trades/latest":
             return (200, #"{"trades":{"DRAM":{"c":["@"],"i":826,"p":43.1,"s":100,"t":"2026-11-13T15:00:00.123456789Z","x":"V","z":"B"}},"currency":"USD"}"#)
         case "/v1beta1/options/snapshots":
-            return (200, #"{"snapshots":{"DRAM270219C00049000":{"greeks":{"delta":0.43,"gamma":0.03,"rho":0.04,"theta":-0.03,"vega":0.09},"impliedVolatility":0.627,"latestQuote":{"ap":4.25,"as":162,"ax":"C","bp":3.4,"bs":180,"bx":"C","c":"A","t":"2026-11-13T15:00:00Z"},"latestTrade":{"c":"I","p":2.78,"s":1,"t":"2026-11-13T14:00:00Z","x":"C"},"dailyBar":{"c":2.78,"h":2.8,"l":2.7,"n":3,"o":2.7,"t":"2026-11-13T05:00:00Z","v":12,"vw":2.75}}},"next_page_token":null}"#)
+            return (200, #"{"snapshots":{"DRAM270219C00049000":{"greeks":{"delta":0.43,"gamma":0.03,"rho":0.04,"theta":-0.03,"vega":0.09},"impliedVolatility":0.627,"latestQuote":{"ap":4.25,"as":162,"ax":"C","bp":3.4,"bs":180,"bx":"C","c":"A","t":"\#(quoteTime)"},"latestTrade":{"c":"I","p":2.78,"s":1,"t":"2026-11-13T14:00:00Z","x":"C"},"dailyBar":{"c":2.78,"h":2.8,"l":2.7,"n":3,"o":2.7,"t":"2026-11-13T05:00:00Z","v":12,"vw":2.75}}},"next_page_token":null}"#)
+        case "/v2/stocks/DRAM/bars":
+            if barsFail { return (403, #"{"message":"subscription does not permit querying recent SIP data"}"#) }
+            return (200, #"{"bars":[{"c":40.5,"h":40.6,"l":40.4,"n":12,"o":40.45,"t":"2026-11-13T15:00:00Z","v":900,"vw":40.5}],"next_page_token":"more","symbol":"DRAM"}"#)
+        case "/v2/stocks/NONE/bars":
+            return (200, #"{"bars":null,"next_page_token":null,"symbol":"NONE"}"#)
         case "/v1beta1/options/snapshots/DRAM":
             if pageToken == nil {  // page 1 of 2
                 return (200, #"{"snapshots":{"DRAM270319C00050000":{"latestQuote":{"ap":4.6,"as":1,"ax":"C","bp":4.1,"bs":1,"bx":"C","c":"A","t":"2026-11-13T15:00:00Z"}},"DRAM270219C00049500":{"impliedVolatility":0.61,"greeks":{"delta":0.42,"gamma":0,"rho":0,"theta":0,"vega":0}}},"next_page_token":"page2"}"#)
@@ -128,6 +135,14 @@ check("stock latest trade", stockPrices == ["DRAM": 43.1])
 let quotes = try await client.optionQuotes(["DRAM270219C00049000"])
 let q = quotes["DRAM270219C00049000"]!
 check("option snapshot fields", q.bid == 3.4 && q.ask == 4.25 && q.last == 2.78 && q.impliedVolatility == 0.627 && q.delta == 0.43 && q.volume == 12 && q.strike == 49 && q.type == .call)
+let quoteMoment = ISO8601DateFormatter().date(from: "2026-11-13T15:00:00Z")!
+check("option quote time, decimals of a second dropped", q.quotedAt == quoteMoment)
+requests = []
+let priceThen = try await client.stockPrice("DRAM", at: quoteMoment)
+check("stock price at a past moment: the close of the last 1-minute bar", priceThen == 40.5)
+check("bars query: 1Min, the week up to that moment, newest first, limit 1 (\(requests))",
+      requests.count == 1 && ["timeframe=1Min", "start=2026-11-06T15:00:00Z", "end=2026-11-13T15:00:00Z", "sort=desc", "limit=1"].allSatisfy { requests[0].contains($0) })
+check("no bars -> nil", try await client.stockPrice("NONE", at: quoteMoment) == nil)
 do { _ = try await AlpacaClient(keyID: "bad", secretKey: "bad").stockPrices(["DRAM"]); check("bad keys throw", false) }
 catch { expect("bad keys error", error.localizedDescription, "Alpaca: API keys were rejected (HTTP 401)") }
 do { _ = try await AlpacaClient(keyID: "", secretKey: "").stockPrices(["DRAM"]); check("no keys throw", false) }
@@ -278,6 +293,20 @@ expect("moneyness put ITM", spy.moneynessText(spot: 560), "3.4% ITM")
 check("breakEven call = strike + avg", abs(dram.breakEven - 51.31) < 1e-9)
 check("breakEven put = strike − avg", abs(spy.breakEven - 573.8) < 1e-9)
 
+print("— Implied volatility")
+func volatility(_ type: OptionType, price: Double, spot: Double, years: Double = 0.25) -> Double? {
+    blackScholesVolatility(type: type, price: price, spot: spot, strike: 49, years: years, rate: 0.043)
+}
+for type in OptionType.allCases {
+    let value = blackScholesPrice(type: type, spot: 43, strike: 49, years: 0.25, vol: 0.627, rate: 0.043)
+    check("\(type) worth \(price(value)) -> 62.7%", abs((volatility(type, price: value, spot: 43) ?? 0) - 0.627) < 1e-6)
+}
+check("below intrinsic value -> nil", volatility(.call, price: 5.9, spot: 55) == nil)
+check("worth more than at 500% -> nil", volatility(.call, price: 54, spot: 55) == nil)
+check("at expiration -> nil", volatility(.call, price: 2, spot: 43, years: 0) == nil)
+let dramValue = dram.fairValue(spot: 43, at: etDate("2026-11-13 10:00"), vol: 0.5, ratePercent: 4.3)
+check("Position.impliedVolatility undoes fairValue", abs((dram.impliedVolatility(price: dramValue, spot: 43, at: etDate("2026-11-13 10:00"), ratePercent: 4.3) ?? 0) - 0.5) < 1e-6)
+
 print("— Scenario helpers")
 let unnamed = Scenario(name: "", underlyingPrice: 50, date: etDate("2026-11-20 10:00"), ivPercent: 62.7)
 let blank = Scenario(name: "   ", underlyingPrice: 58, date: etDate("2026-12-18 10:00"), ivPercent: 55)
@@ -327,6 +356,34 @@ check("ephemeral: the positions store starts empty", try ephemeralContainer.main
 check("ephemeral: -demoAppearance applies", DemoData.appearance == .dark)
 let ephemeralFound = await ephemeral.findHyperliquidSymbol(for: "pltr")
 check("ephemeral: symbol search uses the (stubbed) network", ephemeralFound?.symbol == "km:PLTR" && ephemeralFound?.price == 180.5)
+
+print("— Refresh: IV at the time of the option's quote (stubbed network)")
+ephemeral.alpacaKeyID = "key"
+ephemeral.alpacaSecretKey = "secret"
+ephemeral.ratePercent = 4.3
+let quoted = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: expiry, contracts: 1, averagePrice: 2.31, hyperliquidSymbol: "xyz:DRAM")
+func barRequests() -> Int { requests.filter { $0.contains("/bars") }.count }
+requests = []
+await ephemeral.refresh([quoted])
+let ivThen = quoted.impliedVolatility(price: 3.825, spot: 40.5, at: quoteMoment, ratePercent: 4.3) ?? 0
+check("old quote: IV from its mid and the stock's price then (\(percent(ivThen)), not Alpaca's 62.7%)",
+      ephemeral.quote(for: quoted)?.impliedVolatility == ivThen && ivThen > 0.7 && barRequests() == 1)
+check("that IV is saved with the position and values it", quoted.lastIV == ivThen && ephemeral.impliedVolatility(for: quoted) == ivThen)
+await ephemeral.refresh([quoted])
+check("same quote again: the stock's price then is not asked for twice", ephemeral.quote(for: quoted)?.impliedVolatility == ivThen && barRequests() == 1)
+quoteTime = "2026-11-13T15:05:00Z"
+barsFail = true
+await ephemeral.refresh([quoted])
+check("the stock's price then is unavailable: Alpaca's IV stays, no error", ephemeral.quote(for: quoted)?.impliedVolatility == 0.627 && ephemeral.errorMessage == nil)
+barsFail = false
+quoteTime = Date.now.formatted(.iso8601)
+requests = []
+await ephemeral.refresh([quoted])
+let quotedNow = ephemeral.quote(for: quoted)?.quotedAt ?? .distantPast
+check("quoted just now: paired with the stock's latest price, no bars request",
+      ephemeral.quote(for: quoted)?.impliedVolatility == quoted.impliedVolatility(price: 3.825, spot: 43.1, at: quotedNow, ratePercent: 4.3)
+          && abs(quotedNow.timeIntervalSinceNow) < 5 && barRequests() == 0)
+quoteTime = "2026-11-13T15:00:00.123456789Z"
 
 print("— MarketStore in demo mode (no network, no settings)")
 UserDefaults.standard.register(defaults: ["demo": true, "ephemeral": false])  // volatile; nothing is written

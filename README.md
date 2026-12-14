@@ -78,7 +78,8 @@ Things to know:
 
 Open **Settings** (⌘,) and paste an Alpaca API key ID and secret. Paper-trading keys are enough. This adds:
 
-- live option quotes (bid, ask, last trade) and implied volatility for your contracts;
+- live option quotes (bid, ask, last trade) and implied volatility for your contracts, including the
+  early and late option sessions (7:30–9:25 AM and 4:00–4:15 PM Eastern) of the contracts that have them;
 - an option-chain browser when adding a position, so you pick the expiration and strike instead of
   typing them;
 - stock prices for any ticker, and the real market calendar.
@@ -93,7 +94,13 @@ after hours) and from Hyperliquid when they are closed.
 - **Time.** Options are treated as expiring at 4:00 PM Eastern on their expiration date. All dates and
   times in the app are Eastern.
 - **Synthetic value.** The model's value right now, from the current underlying price and the contract's
-  implied volatility: the live one from Alpaca when available, otherwise the one saved with the position.
+  implied volatility.
+- **Implied volatility.** With Alpaca keys, the app works it out from the contract's latest bid and ask and
+  the stock's price at that moment. Options are quoted for fewer hours than stocks trade, so between
+  option sessions the implied volatility stays where the last quote left it while the underlying price
+  keeps moving: the value follows the stock after hours, overnight and at weekends. (Alpaca's own figure
+  is not used for this. It pairs the last quote with the stock's current price, however old the quote is.)
+  Without keys, it is the one saved with the position.
 - **Scenarios** use the price, date and implied volatility you set, so they do not predict how implied
   volatility itself will change.
 

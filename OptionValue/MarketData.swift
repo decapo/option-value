@@ -33,7 +33,7 @@ struct MarketData {
         optionQuotes[position.symbol]
     }
 
-    /// The contract's market IV, or the last one we saw if Alpaca is unavailable.
+    /// The contract's IV when it was last quoted, or the last one we saw if Alpaca is unavailable.
     func impliedVolatility(for position: Position) -> Double? {
         quote(for: position)?.impliedVolatility ?? position.lastIV
     }
@@ -68,6 +68,8 @@ final class MarketStore {
     private(set) var errorMessage: String?
     /// True when the last refresh could not reach Alpaca (so prices fall back to Hyperliquid).
     private(set) var alpacaFailed = false
+    /// The stock's price when each contract (by OCC symbol) was last quoted, kept until its quote changes.
+    @ObservationIgnored private var spotsAtQuote: [String: (quotedAt: Date, spot: Double)] = [:]
 
     var session: MarketSession { data.session }
 
@@ -113,6 +115,11 @@ final class MarketStore {
             do {
                 newData.stockPrices = try await client.stockPrices(Array(Set(positions.map(\.underlying))))
                 newData.optionQuotes = try await client.optionQuotes(positions.map(\.symbol))
+                for position in positions {
+                    if let iv = await impliedVolatilityAtQuote(of: position, in: newData, client: client) {
+                        newData.optionQuotes[position.symbol]?.impliedVolatility = iv
+                    }
+                }
             } catch {
                 let message = error.localizedDescription
                 problems.append(message.hasPrefix("Alpaca") ? message : "Alpaca: \(message)")
@@ -252,6 +259,27 @@ final class MarketStore {
 
     private var alpaca: AlpacaClient {
         AlpacaClient(keyID: alpacaKeyID, secretKey: alpacaSecretKey)
+    }
+
+    /// The IV implied by the contract's latest bid and ask and the stock's price at that moment.
+    /// Alpaca's own IV pairs the quote with the stock's price now. That is wrong whenever the option has
+    /// stopped being quoted and the stock has moved since: after the option session ends at 4:00 or
+    /// 4:15 PM ET, overnight and at weekends. Valued with it, a position would stay at its last quote.
+    /// Nil (so Alpaca's IV stays) without a two-sided quote, or if the stock's price then can't be found.
+    private func impliedVolatilityAtQuote(of position: Position, in data: MarketData, client: AlpacaClient) async -> Double? {
+        guard let quote = data.quote(for: position), let quotedAt = quote.quotedAt,
+              let bid = quote.bid, let ask = quote.ask, bid > 0, ask > 0 else { return nil }
+        let spot: Double?
+        if quotedAt.timeIntervalSinceNow > -60 {  // quoted just now: the stock's latest price is the one
+            spot = data.stockPrices[position.underlying]
+        } else if let known = spotsAtQuote[position.symbol], known.quotedAt == quotedAt {
+            spot = known.spot
+        } else {
+            spot = try? await client.stockPrice(position.underlying, at: quotedAt)
+            if let spot { spotsAtQuote[position.symbol] = (quotedAt, spot) }
+        }
+        guard let spot else { return nil }
+        return position.impliedVolatility(price: (bid + ask) / 2, spot: spot, at: quotedAt, ratePercent: ratePercent)
     }
 
     private func save(_ value: Any, _ key: String) {

@@ -38,6 +38,21 @@ func blackScholesPrice(type: OptionType, spot: Double, strike: Double, years: Do
     }
 }
 
+/// The volatility at which `blackScholesPrice` gives `price`, found by bisection between 1% and 500%.
+/// Nil when no volatility in that range does (a price below intrinsic value, say) or at expiration.
+func blackScholesVolatility(type: OptionType, price: Double, spot: Double, strike: Double, years: Double, rate: Double) -> Double? {
+    func value(_ vol: Double) -> Double {
+        blackScholesPrice(type: type, spot: spot, strike: strike, years: years, vol: vol, rate: rate)
+    }
+    var low = 0.01, high = 5.0
+    guard years > 0, value(low) <= price, price <= value(high) else { return nil }
+    for _ in 0..<40 {
+        let middle = (low + high) / 2
+        if value(middle) < price { low = middle } else { high = middle }
+    }
+    return (low + high) / 2
+}
+
 func intrinsicValue(type: OptionType, spot: Double, strike: Double) -> Double {
     switch type {
     case .call: return max(spot - strike, 0)

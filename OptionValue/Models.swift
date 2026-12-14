@@ -116,6 +116,13 @@ extension Position {
                           years: yearsBetween(date, expirationMoment(expiration)),
                           vol: vol, rate: ratePercent / 100)
     }
+
+    /// The IV at which `fairValue` gives `price` at that underlying price and moment, or nil if none does.
+    func impliedVolatility(price: Double, spot: Double, at date: Date, ratePercent: Double) -> Double? {
+        blackScholesVolatility(type: optionType, price: price, spot: spot, strike: strike,
+                               years: yearsBetween(date, expirationMoment(expiration)),
+                               rate: ratePercent / 100)
+    }
 }
 
 extension Scenario {
