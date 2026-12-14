@@ -12,6 +12,7 @@ nonisolated(unsafe) var allClocksFail = false
 nonisolated(unsafe) var requests: [String] = []
 nonisolated(unsafe) var loopPages = 0              // requests served for the endless LOOP chain
 nonisolated(unsafe) var quoteTime = "2026-11-13T15:00:00.123456789Z"  // when the option snapshot was quoted
+nonisolated(unsafe) var snapshotSymbol = "DRAM270219C00049000"         // the contract the option snapshot is for
 nonisolated(unsafe) var barsFail = false           // stock bars answer 403
 // Hyperliquid: the allMids answer of each exchange ("" is the main one), the perpDexs answer, and a switch
 // that makes every request fail as if the network were down.
@@ -78,7 +79,7 @@ final class StubNetwork: URLProtocol {
         case "/v2/stocks/trades/latest":
             return (200, #"{"trades":{"DRAM":{"c":["@"],"i":826,"p":43.1,"s":100,"t":"2026-11-13T15:00:00.123456789Z","x":"V","z":"B"}},"currency":"USD"}"#)
         case "/v1beta1/options/snapshots":
-            return (200, #"{"snapshots":{"DRAM270219C00049000":{"greeks":{"delta":0.43,"gamma":0.03,"rho":0.04,"theta":-0.03,"vega":0.09},"impliedVolatility":0.627,"latestQuote":{"ap":4.25,"as":162,"ax":"C","bp":3.4,"bs":180,"bx":"C","c":"A","t":"\#(quoteTime)"},"latestTrade":{"c":"I","p":2.78,"s":1,"t":"2026-11-13T14:00:00Z","x":"C"},"dailyBar":{"c":2.78,"h":2.8,"l":2.7,"n":3,"o":2.7,"t":"2026-11-13T05:00:00Z","v":12,"vw":2.75}}},"next_page_token":null}"#)
+            return (200, #"{"snapshots":{"\#(snapshotSymbol)":{"greeks":{"delta":0.43,"gamma":0.03,"rho":0.04,"theta":-0.03,"vega":0.09},"impliedVolatility":0.627,"latestQuote":{"ap":4.25,"as":162,"ax":"C","bp":3.4,"bs":180,"bx":"C","c":"A","t":"\#(quoteTime)"},"latestTrade":{"c":"I","p":2.78,"s":1,"t":"2026-11-13T14:00:00Z","x":"C"},"dailyBar":{"c":2.78,"h":2.8,"l":2.7,"n":3,"o":2.7,"t":"2026-11-13T05:00:00Z","v":12,"vw":2.75}}},"next_page_token":null}"#)
         case "/v2/stocks/DRAM/bars":
             if barsFail { return (403, #"{"message":"subscription does not permit querying recent SIP data"}"#) }
             return (200, #"{"bars":[{"c":40.5,"h":40.6,"l":40.4,"n":12,"o":40.45,"t":"2026-11-13T15:00:00Z","v":900,"vw":40.5}],"next_page_token":"more","symbol":"DRAM"}"#)
@@ -284,7 +285,8 @@ expect("countdown today", expiryCountdown(expiry, now: etDate("2027-02-19 15:59"
 expect("countdown at 4 PM", expiryCountdown(expiry, now: etDate("2027-02-19 16:00")), "Expired")
 expect("countdown next day", expiryCountdown(expiry, now: etDate("2027-02-20 09:00")), "Expired")
 expect("countdownText uses now", dram.countdownText, expiryCountdown(expiry))
-check("daysToExpiration positive before expiry", dram.daysToExpiration > 0 && abs(dram.daysToExpiration - expirationMoment(expiry).timeIntervalSinceNow / 86_400) < 0.001)
+let unexpired = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: defaultMonthlyExpiration(), contracts: 1, averagePrice: 1, hyperliquidSymbol: "")
+check("daysToExpiration counts to 4 PM ET on the expiration day", unexpired.daysToExpiration > 27 && abs(unexpired.daysToExpiration - expirationMoment(unexpired.expiration).timeIntervalSinceNow / 86_400) < 0.001)
 expect("moneyness call OTM", dram.moneynessText(spot: 42.83), "12.6% OTM")
 expect("moneyness call ITM", dram.moneynessText(spot: 50.5), "3.1% ITM")
 expect("moneyness at the money", dram.moneynessText(spot: 49.2), "At the money")
@@ -377,26 +379,35 @@ await ephemeral.refresh([quoted])
 check("the stock's price then is unavailable: Alpaca's IV stays, no error", ephemeral.quote(for: quoted)?.impliedVolatility == 0.627 && ephemeral.errorMessage == nil)
 barsFail = false
 quoteTime = Date.now.formatted(.iso8601)
+snapshotSymbol = unexpired.symbol  // a contract that has not expired, whenever the tests run
 requests = []
-await ephemeral.refresh([quoted])
-let quotedNow = ephemeral.quote(for: quoted)?.quotedAt ?? .distantPast
-check("quoted just now: paired with the stock's latest price, no bars request",
-      ephemeral.quote(for: quoted)?.impliedVolatility == quoted.impliedVolatility(price: 3.825, spot: 43.1, at: quotedNow, ratePercent: 4.3)
+await ephemeral.refresh([unexpired])
+let quotedNow = ephemeral.quote(for: unexpired)?.quotedAt ?? .distantPast
+let ivNow = unexpired.impliedVolatility(price: 3.825, spot: 43.1, at: quotedNow, ratePercent: 4.3)
+check("quoted just now: paired with the stock's latest price, no bars request (\(percent(ivNow)))",
+      ivNow != nil && ephemeral.quote(for: unexpired)?.impliedVolatility == ivNow
           && abs(quotedNow.timeIntervalSinceNow) < 5 && barRequests() == 0)
 quoteTime = "2026-11-13T15:00:00.123456789Z"
+snapshotSymbol = "DRAM270219C00049000"
 
 print("— MarketStore in demo mode (no network, no settings)")
 UserDefaults.standard.register(defaults: ["demo": true, "ephemeral": false])  // volatile; nothing is written
 let store = MarketStore()
 check("demo keys and session", store.hasAlpacaKeys && store.alpacaKeyID == "DEMO-KEY-ID" && store.session == .closed && store.lastUpdated != nil)
-let demoDRAM = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: expiry, contracts: 400, averagePrice: 2.31, hyperliquidSymbol: "xyz:DRAM")
+let demoDays = DemoData.expirations
+let fridayParts = demoDays.map { easternCalendar.dateComponents([.weekday, .day, .month], from: $0) }
+check("demo expirations: four third Fridays in a row, the first at least 28 days away (\(demoDays.map(dayFormatter.string)))",
+      demoDays.count == 4 && fridayParts.allSatisfy { $0.weekday == 6 && (15...21).contains($0.day ?? 0) }
+          && zip(fridayParts, fridayParts.dropFirst()).allSatisfy { ($1.month ?? 0) == ($0.month ?? 0) % 12 + 1 }
+          && demoDays[0] == defaultMonthlyExpiration())
+let demoDRAM = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: demoDays[2], contracts: 400, averagePrice: 2.31, hyperliquidSymbol: "xyz:DRAM")
 check("demo DRAM priced from Hyperliquid while closed", store.underlyingPrice(for: demoDRAM) == MarketData.Price(value: 42.83, source: .hyperliquid))
 check("demo DRAM IV from quote", store.impliedVolatility(for: demoDRAM) == 0.627 && store.quote(for: demoDRAM)?.impliedVolatility == 0.627)
 let mv = store.marketValue(for: demoDRAM) ?? 0
 // Each call values at its own `.now`, so allow $1 of time decay between calls.
 check("marketValue = synthetic × 400 × 100, profit = mv − cost (\(money(mv)))", abs(mv - (store.syntheticValue(for: demoDRAM) ?? 0) * 40_000) < 1 && abs((store.profit(for: demoDRAM) ?? 0) - (mv - 92_400)) < 1)
 let demoChain = try await store.chain(underlying: "dram", type: .call)
-check("demo chain: 4 expirations × 25 strikes, sorted, includes $49 Feb 19", demoChain.count == 100 && Set(demoChain.map(\.expiration)).count == 4 && demoChain.contains { $0.symbol == "DRAM270219C00049000" })
+check("demo chain: 4 expirations × 25 strikes, sorted, includes the sample $49 call", demoChain.count == 100 && Set(demoChain.map(\.expiration)).count == 4 && demoChain.contains { $0.symbol == demoDRAM.symbol })
 check("demo chain unknown ticker -> empty", try await store.chain(underlying: "ZZZZ", type: .put).isEmpty)
 let knownHL = await store.hyperliquidPrice("xyz:DRAM"), unknownHL = await store.hyperliquidPrice("xyz:NOPE")
 check("demo hyperliquidPrice", knownHL == 42.83 && unknownHL == nil)
@@ -427,7 +438,7 @@ check("three sample positions: \(samples.map(\.title))", samples.map(\.title) ==
 check("each has a Hyperliquid symbol", samples.map(\.hyperliquidSymbol) == ["xyz:DRAM", "xyz:NVDA", "xyz:TSLA"])
 check("each has a saved IV", samples.map(\.lastIV) == [0.627, 0.48, 0.52])
 let tsla = samples[2]
-check("TSLA put: 10 × $14.50, expires Dec 18 '26", tsla.contracts == 10 && tsla.averagePrice == 14.5 && tsla.expirationText == "Dec 18 '26" && tsla.optionType == .put)
+check("TSLA put: 10 × $14.50, the nearest expiration; NVDA the next, DRAM the third", tsla.contracts == 10 && tsla.averagePrice == 14.5 && tsla.optionType == .put && samples.map(\.expiration) == [demoDays[2], demoDays[1], demoDays[0]])
 let tslaScenario = tsla.sortedScenarios.first
 check("TSLA: one unnamed scenario, $380, IV 55, 14 days out", tsla.scenarios.count == 1 && tslaScenario?.name == "" && tslaScenario?.underlyingPrice == 380 && tslaScenario?.ivPercent == 55 && abs((tslaScenario?.date.timeIntervalSinceNow ?? 0) / 86_400 - 14) < 1)
 check("scenario counts DRAM 2, NVDA 0", samples[0].scenarios.count == 2 && samples[1].scenarios.isEmpty)
@@ -449,7 +460,7 @@ for ticker in ["DRAM", "NVDA", "TSLA"] {
     check("demo chain for \(ticker): \(quotes.count) contracts", quotes.count == 100)
 }
 let tslaChain = try await store.chain(underlying: "TSLA", type: .put)
-check("TSLA chain contains the $400 Dec 18 put", tslaChain.contains { $0.symbol == tsla.symbol })
+check("TSLA chain contains the sample $400 put", tslaChain.contains { $0.symbol == tsla.symbol })
 check("no demo chain for SPY", try await store.chain(underlying: "SPY", type: .put).isEmpty)
 
 print("\n\(passes) passed, \(failures) failed")

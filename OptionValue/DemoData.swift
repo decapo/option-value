@@ -65,8 +65,15 @@ enum DemoData {
     /// Base implied volatility per ticker, used for the canned chains.
     private static let baseIV = ["DRAM": 0.627, "NVDA": 0.48, "TSLA": 0.52]
 
-    /// Expiration days of the canned chains (third Fridays).
-    private static let chainExpirations = ["2026-12-18", "2027-01-15", "2027-02-19", "2027-03-19"]
+    /// Expiration days of the sample positions and the canned chains: the next four monthly expirations
+    /// (third Fridays), the first at least 28 days away. Worked out at launch, so the samples never expire.
+    static let expirations: [Date] = {
+        var days = [defaultMonthlyExpiration()]
+        for _ in 1...3 {
+            days.append(defaultMonthlyExpiration(now: days[days.count - 1]))
+        }
+        return days
+    }()
 
     /// Market data for the sample positions, as a refresh would return it. The market is closed.
     /// Without keys there are no Alpaca prices or quotes, as in the real app.
@@ -77,9 +84,9 @@ enum DemoData {
         guard withKeys else { return data }
         data.stockPrices = stockPrices
         let quotes = [
-            quote("DRAM", .call, 49, "2027-02-19", bid: 3.40, ask: 4.25, last: 2.78, iv: 0.627, delta: 0.43, volume: 184),
-            quote("NVDA", .call, 180, "2027-01-15", bid: 6.95, ask: 7.40, last: 7.10, iv: 0.48, delta: 0.36, volume: 8_421),
-            quote("TSLA", .put, 400, "2026-12-18", bid: 18.90, ask: 19.55, last: 19.10, iv: 0.52, delta: -0.38, volume: 12_840),
+            quote("DRAM", .call, 49, expirations[2], bid: 3.40, ask: 4.25, last: 2.78, iv: 0.627, delta: 0.43, volume: 184),
+            quote("NVDA", .call, 180, expirations[1], bid: 6.95, ask: 7.40, last: 7.10, iv: 0.48, delta: 0.36, volume: 8_421),
+            quote("TSLA", .put, 400, expirations[0], bid: 18.90, ask: 19.55, last: 19.10, iv: 0.52, delta: -0.38, volume: 12_840),
         ]
         data.optionQuotes = Dictionary(uniqueKeysWithValues: quotes.map { ($0.symbol, $0) })
         return data
@@ -92,9 +99,7 @@ enum DemoData {
         let step: Double = spot < 100 ? 1 : 5
         let center = (spot / step).rounded() * step
         var quotes: [OptionQuote] = []
-        for day in chainExpirations {
-            let expiration = date(day)
-            guard expirationMoment(expiration) > .now else { continue }
+        for expiration in expirations {
             for offset in -12...12 {
                 let strike = center + Double(offset) * step
                 quotes.append(chainQuote(underlying, type, strike: strike, expiration: expiration, spot: spot, baseIV: iv))
@@ -108,15 +113,15 @@ enum DemoData {
     private static func seed(_ context: ModelContext) {
         let start = Date.now.addingTimeInterval(-3_600)
 
-        let dram = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: date("2027-02-19"),
+        let dram = Position(underlying: "DRAM", optionType: .call, strike: 49, expiration: expirations[2],
                             contracts: 400, averagePrice: 2.31, hyperliquidSymbol: "xyz:DRAM")
         dram.lastIV = 0.627
         dram.createdAt = start
-        let nvda = Position(underlying: "NVDA", optionType: .call, strike: 180, expiration: date("2027-01-15"),
+        let nvda = Position(underlying: "NVDA", optionType: .call, strike: 180, expiration: expirations[1],
                             contracts: 20, averagePrice: 9.80, hyperliquidSymbol: "xyz:NVDA")
         nvda.lastIV = 0.48
         nvda.createdAt = start.addingTimeInterval(60)
-        let tsla = Position(underlying: "TSLA", optionType: .put, strike: 400, expiration: date("2026-12-18"),
+        let tsla = Position(underlying: "TSLA", optionType: .put, strike: 400, expiration: expirations[0],
                             contracts: 10, averagePrice: 14.50, hyperliquidSymbol: "xyz:TSLA")
         tsla.lastIV = 0.52
         tsla.createdAt = start.addingTimeInterval(120)
@@ -145,18 +150,12 @@ enum DemoData {
         return calendar.date(bySettingHour: 10, minute: 0, second: 0, of: day) ?? day
     }
 
-    /// A fixed YYYY-MM-DD day (midnight ET).
-    private static func date(_ day: String) -> Date {
-        dayFormatter.date(from: day) ?? .now
-    }
-
-    private static func quote(_ underlying: String, _ type: OptionType, _ strike: Double, _ day: String,
+    private static func quote(_ underlying: String, _ type: OptionType, _ strike: Double, _ expiration: Date,
                               bid: Double, ask: Double, last: Double, iv: Double, delta: Double,
                               volume: Double) -> OptionQuote {
-        let expiration = date(day)
-        return OptionQuote(symbol: optionSymbol(underlying: underlying, type: type, strike: strike, expiration: expiration),
-                           underlying: underlying, type: type, strike: strike, expiration: expiration,
-                           bid: bid, ask: ask, last: last, impliedVolatility: iv, delta: delta, volume: volume)
+        OptionQuote(symbol: optionSymbol(underlying: underlying, type: type, strike: strike, expiration: expiration),
+                    underlying: underlying, type: type, strike: strike, expiration: expiration,
+                    bid: bid, ask: ask, last: last, impliedVolatility: iv, delta: delta, volume: volume)
     }
 
     /// One chain row: a small volatility smile, mid from Black-Scholes, a spread of 6% (at least 5 cents),
